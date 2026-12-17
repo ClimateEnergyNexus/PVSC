@@ -30,20 +30,31 @@ def _build_tou_data():
             price = period_df["tou_prices"].iloc[0]
             tou_prices[period_type] = price
             tou_periods[period_type] = {"hours": hours}
+        base_price = tou_prices.get("flat", float(np.mean(list(tou_prices.values()))))
         tou_data[city] = {
             "tou_prices": tou_prices,
             "tou_periods": tou_periods,
-            "tou_sell_prices": dict(tou_prices),
+            "tou_sell_prices": {k: base_price for k in tou_prices},
         }
     return tou_data
+
+
+DEFAULT_TECH_SPECS = {
+    "AMS": {"pv_cost_per_kw": 990.0, "ess_cost_per_kwh": 177.0},
+    "JHB": {"pv_cost_per_kw": 800.0, "ess_cost_per_kwh": 125.0},
+    "LOA": {"pv_cost_per_kw": 1120.0, "ess_cost_per_kwh": 219.0},
+    "MEL": {"pv_cost_per_kw": 720.0, "ess_cost_per_kwh": 160.0},
+    "SPO": {"pv_cost_per_kw": 680.0, "ess_cost_per_kwh": 125.0},
+    "SZH": {"pv_cost_per_kw": 550.0, "ess_cost_per_kwh": 73.0},
+}
 
 
 def _build_tech_specs():
     path = r"D:\data\Technical and Economic Specifications.xlsx"
     if not os.path.exists(path):
-        raise FileNotFoundError(f"Technical and economic specifications file not found: {path}")
+        return dict(DEFAULT_TECH_SPECS)
     df = pd.read_excel(path)
-    tech_specs = {}
+    tech_specs = dict(DEFAULT_TECH_SPECS)
     for _, row in df.iterrows():
         city = row["city"]
         tech_specs[city] = {
@@ -81,9 +92,12 @@ class EconomicConfig:
     charge_service_price: float = 0.04
     carbon_benefit: float = 0.007
     salvage_rate: float = 0.10
+    charger_om_rate: float = 0.02
+    host_fee_rate: float = 0.25
+    tax_rate: float = 0.25
 
     pv_cost_per_kw: float = 550
-    ess_cost_per_kwh: float = 270
+    ess_cost_per_kwh: float = 73
     om_cost_pv_per_kw_year: float = 10
     om_cost_ess_per_kwh_year: float = 4
 
@@ -96,7 +110,8 @@ class EconomicConfig:
     pv_degradation_rate_per_year: float = 0.005
     ess_cycle_life: int = 6000
     ess_eol_capacity_frac: float = 0.80
-    ess_avg_dod: float = 0.90
+    ess_avg_dod: float = 0.80
+    max_storage_duration_h: float = 5.0
 
     max_pv_capacity_kw: float = 100
     max_ess_capacity_kwh: float = 500
@@ -223,6 +238,13 @@ class StationPVESSOptimizer:
         tou_sell_all = self._tou_sell_prices
         tou_periods_all = self._tou_periods_arr
 
+        charger_num = int(self.site_info.get("charger_num", 0))
+        avg_power = float(self.site_info.get("avg_power", 0))
+        capex_charger = charger_num * per_charger_cost(avg_power)
+        capex_total = pv_capacity_kw * cfg.pv_cost_per_kw + ess_capacity_kwh * cfg.ess_cost_per_kwh + capex_charger
+        dep_yr = capex_total / (cfg.project_lifetime or len(years))
+        om_charger = capex_charger * cfg.charger_om_rate
+
         eta_c = cfg.ess_charge_eff
         eta_d = cfg.ess_discharge_eff
 
@@ -251,6 +273,7 @@ class StationPVESSOptimizer:
             y_tou_periods = tou_periods_all[mask]
 
             yr = year_results[year]
+            yr_charge_margin = 0.0
             for pv_unit, load, price_buy, price_sell, tou_period in zip(
                 y_pv_unit,
                 y_charge,
@@ -272,13 +295,16 @@ class StationPVESSOptimizer:
                 batt_to_grid = 0.0
                 grid_to_load = 0.0
                 grid_to_batt = 0.0
+                chg_rem = p_max
+                dis_rem = p_max
 
-                if surplus_pv > 1e-6 and effective_ess_kwh > 0:
+                if surplus_pv > 1e-6 and effective_ess_kwh > 0 and tou_period != "peak":
                     available_space = max(0.0, soc_max - soc)
-                    max_charge_power = min(p_max, available_space / dt / eta_c)
+                    max_charge_power = min(chg_rem, available_space / dt / eta_c)
                     pv_to_batt = min(surplus_pv, max_charge_power)
                     soc += pv_to_batt * dt * eta_c
                     soc = min(soc, soc_max)
+                    chg_rem -= pv_to_batt
                     surplus_pv -= pv_to_batt
 
                 if surplus_pv > 1e-6:
@@ -286,32 +312,35 @@ class StationPVESSOptimizer:
 
                 if residual_load > 1e-6 and effective_ess_kwh > 0 and tou_period == "peak":
                     available_energy = max(0.0, soc - soc_min)
-                    max_discharge_power = min(p_max, available_energy / dt / eta_d)
+                    max_discharge_power = min(dis_rem, available_energy / dt * eta_d)
                     batt_to_load = min(residual_load, max_discharge_power)
                     soc -= batt_to_load * dt / eta_d
                     soc = max(soc, soc_min)
+                    dis_rem -= batt_to_load
                     residual_load -= batt_to_load
 
                 if residual_load > 1e-6:
                     grid_to_load = residual_load
 
-                if effective_ess_kwh > 0 and tou_period == "valley":
+                if effective_ess_kwh > 0 and tou_period == "valley" and chg_rem > 1e-6:
                     available_space = max(0.0, soc_max - soc)
                     if available_space > 1e-6:
-                        max_charge_power_grid = min(p_max, available_space / dt / eta_c)
+                        max_charge_power_grid = min(chg_rem, available_space / dt / eta_c)
                         if max_charge_power_grid > 1e-6:
                             grid_to_batt = max_charge_power_grid
                             soc += grid_to_batt * dt * eta_c
                             soc = min(soc, soc_max)
+                            chg_rem -= grid_to_batt
 
-                if effective_ess_kwh > 0 and tou_period == "peak":
+                if effective_ess_kwh > 0 and tou_period == "peak" and dis_rem > 1e-6:
                     available_energy = max(0.0, soc - soc_min)
                     if available_energy > 1e-6:
-                        max_discharge_power_grid = min(p_max, available_energy / dt / eta_d)
+                        max_discharge_power_grid = min(dis_rem, available_energy / dt * eta_d)
                         if max_discharge_power_grid > 1e-6:
                             batt_to_grid = max_discharge_power_grid
                             soc -= batt_to_grid * dt / eta_d
                             soc = max(soc, soc_min)
+                            dis_rem -= batt_to_grid
 
                 batt_through = batt_to_load + batt_to_grid
 
@@ -321,13 +350,17 @@ class StationPVESSOptimizer:
                 revenue_charge = load * dt * (
                     price_buy * cfg.charge_energy_multiplier
                     + cfg.charge_service_price
-                    + cfg.carbon_benefit
+                )
+                yr_charge_margin += load * dt * (
+                    price_buy * (cfg.charge_energy_multiplier - 1.0)
+                    + cfg.charge_service_price
                 )
                 cost_grid_buy = (grid_to_load + grid_to_batt) * dt * price_buy
                 revenue_grid_sell = (pv_to_grid + batt_to_grid) * dt * price_sell
+                carbon_rev = pv_power * dt * cfg.carbon_benefit
 
                 yr["revenue_charge_usd"] += revenue_charge
-                yr["year_revenue"] += revenue_charge + revenue_grid_sell - cost_grid_buy
+                yr["year_revenue"] += revenue_charge + revenue_grid_sell + carbon_rev - cost_grid_buy
                 yr["pv_value_usd"] += (pv_to_load * price_buy + pv_to_grid * price_sell) * dt
 
             cumulative_ess_throughput += yr["battery_throughput_kwh"]
@@ -336,8 +369,12 @@ class StationPVESSOptimizer:
             yr["ess_degradation_cost_usd"] = degradation_cost
 
             om_cost = (pv_capacity_kw * cfg.om_cost_pv_per_kw_year +
-                       effective_ess_kwh * cfg.om_cost_ess_per_kwh_year)
-            yr["year_revenue"] -= (om_cost + degradation_cost)
+                       ess_capacity_kwh * cfg.om_cost_ess_per_kwh_year +
+                       om_charger)
+            ebitda = yr["year_revenue"] - cfg.host_fee_rate * yr_charge_margin - om_cost - degradation_cost
+            taxable = ebitda - dep_yr
+            tax = cfg.tax_rate * taxable if taxable > 0.0 else 0.0
+            yr["year_revenue"] = ebitda - tax
 
         return year_results
 
@@ -378,18 +415,20 @@ class StationPVESSOptimizer:
         cfg = self.config
         max_pv = max(cfg.max_pv_capacity_kw, 0.0)
         max_ess = max(cfg.max_ess_capacity_kwh, 0.0)
+        max_dur = max(cfg.max_storage_duration_h, 0.0)
 
         def objective(x):
-            pv_kw, ess_kwh = x
+            pv_kw, dur_h = x
+            ess_kwh = min(pv_kw * dur_h, max_ess)
             return -self.compute_npv(pv_kw, ess_kwh)
 
-        bounds = [(0.0, max_pv), (0.0, max_ess)]
-        x0 = [max_pv * 0.3, max_ess * 0.3]
+        bounds = [(0.0, max_pv), (0.0, max_dur)]
+        x0 = [max_pv * 0.3, max_dur * 0.3]
 
         result = minimize(objective, x0, method="L-BFGS-B", bounds=bounds, options={"maxiter": 50})
 
         opt_pv_kw = max(0.0, result.x[0])
-        opt_ess_kwh = max(0.0, result.x[1])
+        opt_ess_kwh = min(max(0.0, opt_pv_kw * result.x[1]), max_ess)
         return opt_pv_kw, opt_ess_kwh
 
     def get_summary(self, pv_kw: float, ess_kwh: float) -> Dict:
@@ -412,15 +451,15 @@ class StationPVESSOptimizer:
 
         npv = self.compute_npv(pv_kw, ess_kwh, year_results)
 
-        r = cfg.discount_rate
-        if avg_cf > 0:
-            static_pb = capex_total / avg_cf
-            if static_pb * r < 1.0:
-                payback = -np.log(1 - static_pb * r) / np.log(1 + r)
-            else:
-                payback = float("inf")
-        else:
-            payback = float("inf")
+        grid_results = self.simulate_with_capacities(0.0, 0.0)
+        grid_avg_cf = np.mean([grid_results[y]["year_revenue"] for y in years])
+        grid_npv = self.compute_npv(0.0, 0.0, grid_results)
+        inc_npv = npv - grid_npv
+        inc_capex = capex_pv + capex_ess
+        inc_cf = avg_cf - grid_avg_cf
+        inc_payback = (inc_capex / inc_cf) if inc_cf > 1e-6 else float("inf")
+
+        payback = (capex_total / avg_cf) if avg_cf > 1e-6 else float("inf")
 
         return {
             "city": self.city,
@@ -445,6 +484,9 @@ class StationPVESSOptimizer:
             "avg_ess_degradation_cost_usd": avg_ess_degr,
             "npv_usd": npv,
             "payback_years": payback,
+            "grid_only_npv_usd": grid_npv,
+            "incremental_npv_usd": inc_npv,
+            "incremental_payback_years": inc_payback,
         }
 
 
@@ -459,9 +501,7 @@ def load_pv_data(file_path: str, city: str) -> pd.DataFrame:
     df = df.set_index("time").sort_index()
 
     df["ac_power_kw"] = df["ac_power_w"] / 1000.0
-    rated_kw = df["ac_power_kw"].max()
-    if rated_kw <= 0:
-        raise ValueError("Maximum ac_power_kw must be greater than zero")
+    rated_kw = 0.375
 
     df["pv_unit_power_kw"] = df["ac_power_kw"] / rated_kw
     df["year"] = df.index.year
@@ -550,7 +590,13 @@ def run_station_level_optimization(
 
         sites_df = load_sites(city)
 
-        for ssp, period in sorted(all_scenarios):
+        ordered_scenarios = sorted(
+            all_scenarios,
+            key=lambda s: (0 if s[0] == "ERA5" else 1, s[0], s[1]),
+        )
+        hist_caps = {}
+
+        for ssp, period in ordered_scenarios:
             try:
                 pv_df = load_pv_data(pv_files[(ssp, period)], city)
             except Exception:
@@ -569,7 +615,9 @@ def run_station_level_optimization(
                     "avg_power": float(row["avg_power"]),
                 }
 
-                if site_id not in charge_df.columns:
+                if site_id not in charge_df.columns or site_info["avg_power"] <= 0:
+                    continue
+                if charge_df[site_id].sum() <= 0:
                     continue
 
                 try:
@@ -589,7 +637,13 @@ def run_station_level_optimization(
                     optimizer.set_charge_data(charge_df[site_id])
                     optimizer.align_data()
 
-                    opt_pv, opt_ess = optimizer.optimize()
+                    if ssp == "ERA5":
+                        opt_pv, opt_ess = optimizer.optimize()
+                        hist_caps[site_id] = (opt_pv, opt_ess)
+                    elif site_id in hist_caps:
+                        opt_pv, opt_ess = hist_caps[site_id]
+                    else:
+                        opt_pv, opt_ess = optimizer.optimize()
                     all_results.append(optimizer.get_summary(opt_pv, opt_ess))
                 except Exception:
                     continue
