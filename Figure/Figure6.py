@@ -114,9 +114,12 @@ for ax, city in panel_b_axes:
                   (df_b['sensitivity_type'] == 'baseline')]['npv_change'].values[0] * 100
 
     pert = df_b[(df_b['city'] == city) & (df_b['sensitivity_type'] != 'baseline')]
+    vals = [base_v]
     for _, r in pert.iterrows():
         mag = str(r['sensitivity_value']).replace('+', '').replace('-', '')
-        ax.scatter(px[r['sensitivity_type']], r['npv_change'] * 100,
+        v = r['npv_change'] * 100
+        vals.append(v)
+        ax.scatter(px[r['sensitivity_type']], v,
                    marker=param_markers[r['sensitivity_type']],
                    facecolor=param_colors[r['sensitivity_type']],
                    edgecolor='none', alpha=opacity.get(mag, 0.5),
@@ -125,8 +128,9 @@ for ax, city in panel_b_axes:
     ax.axhline(base_v, color='#999999', linestyle='--',
                linewidth=0.5, alpha=0.7, zorder=1)
 
-    ax.set_ylim(base_v - Y_HALF_WINDOW, base_v + Y_HALF_WINDOW)
-    ax.yaxis.set_major_locator(MultipleLocator(Y_TICK_INTERVAL))
+    half_win = max(Y_HALF_WINDOW, max(abs(v - base_v) for v in vals) * 1.35)
+    ax.set_ylim(base_v - half_win, base_v + half_win)
+    ax.yaxis.set_major_locator(MultipleLocator(Y_TICK_INTERVAL if half_win <= 0.35 else 0.20))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f'{v:.2f}'))
 
     ax.set_xticks(list(px.values()))

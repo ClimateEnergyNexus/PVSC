@@ -65,9 +65,12 @@ gs = fig.add_gridspec(nrows=2, ncols=6,
 
 
 def plot_panel(ax, city, mean_col, lower_col, upper_col,
-               ylim, yticks, ytick_labels=None, show_yticks=True):
+               ylim, yticks, ytick_labels=None, show_yticks=True, baseline=0.0):
     for ssp in ssp_order:
         d  = get_series(city, ssp, [mean_col, lower_col, upper_col])
+        if baseline != 0.0:
+            for col in (mean_col, lower_col, upper_col):
+                d[col][0] = baseline
         st = SSP_STYLE[ssp]
         ax.fill_between(time_x, d[lower_col], d[upper_col],
                         color=st['color'], alpha=0.32, linewidth=0, zorder=2)
@@ -78,7 +81,7 @@ def plot_panel(ax, city, mean_col, lower_col, upper_col,
                 markeredgecolor=st['color'], markeredgewidth=0.75,
                 linewidth=1.2, zorder=5)
 
-    ax.axhline(0, color='#3A3A3A', lw=0.4, zorder=1, alpha=0.7)
+    ax.axhline(baseline, color='#3A3A3A', lw=0.4, zorder=1, alpha=0.7)
 
     ax.set_xticks(time_x)
     ax.set_xticklabels(time_labels, fontsize=fs.FS_TICK, color=fs.COL_TICK)
@@ -115,16 +118,23 @@ for j, city in enumerate(city_order):
     if j == 0:
         ax.set_ylabel(fs.DELTA + 'SSR (%)', fontsize=fs.FS_LABEL, labelpad=3)
 
-ylim_b, yticks_b = (-92, 10), [-80, -60, -40, -20, 0]
-ylbl_b = ['\u221280', '\u221260', '\u221240', '\u221220', '0']
+use_cr_ratio = df['rel_change_mean_pct'].min() >= 0
+if use_cr_ratio:
+    ylim_b, yticks_b = (10, 112), [20, 40, 60, 80, 100]
+    ylbl_b = ['20', '40', '60', '80', '100']
+    ylabel_b, base_b = 'CR (% of historical)', 100.0
+else:
+    ylim_b, yticks_b = (-92, 10), [-80, -60, -40, -20, 0]
+    ylbl_b = ['\u221280', '\u221260', '\u221240', '\u221220', '0']
+    ylabel_b, base_b = fs.DELTA + 'CR (%)', 0.0
 
 for j, city in enumerate(city_order):
     ax = fig.add_subplot(gs[1, j])
     plot_panel(ax, city, 'rel_change_mean_pct',
                'rel_change_lower_pct', 'rel_change_upper_pct',
-               ylim_b, yticks_b, ylbl_b, show_yticks=(j == 0))
+               ylim_b, yticks_b, ylbl_b, show_yticks=(j == 0), baseline=base_b)
     if j == 0:
-        ax.set_ylabel(fs.DELTA + 'CR (%)', fontsize=fs.FS_LABEL, labelpad=3)
+        ax.set_ylabel(ylabel_b, fontsize=fs.FS_LABEL, labelpad=3)
 
 fig.text(0.030, 0.955, 'a', fontsize=fs.FS_PANEL, fontweight='bold',
          color=fs.COL_TEXT, ha='left', va='top')

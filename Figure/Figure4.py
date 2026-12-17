@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+from matplotlib.lines import Line2D
 from matplotlib.patches import FancyBboxPatch, Patch, Rectangle
 from matplotlib.ticker import FuncFormatter
 import numpy as np
@@ -104,7 +105,7 @@ HEATMAP_COLORS = [
 HEATMAP_CMAP = LinearSegmentedColormap.from_list(
     "pvsc_soft_red_blue", HEATMAP_COLORS, N=256
 )
-HEATMAP_NORM = TwoSlopeNorm(vmin=-5.0, vcenter=0.0, vmax=5.0)
+HEATMAP_NORM = TwoSlopeNorm(vmin=-8.0, vcenter=0.0, vmax=8.0)
 
 
 def configure_style() -> None:
@@ -252,7 +253,7 @@ def draw_heatmap(ax: mpl.axes.Axes, profit_df: pd.DataFrame) -> None:
                 va="center",
                 fontsize=FS_ANNOT,
                 fontweight="bold",
-                color="white" if abs(value) > 3.0 else TEXT,
+                color="white" if abs(value) > 4.4 else TEXT,
             )
 
     for row, city in enumerate(CITIES):
@@ -295,21 +296,21 @@ def draw_heatmap(ax: mpl.axes.Axes, profit_df: pd.DataFrame) -> None:
     cax = ax.inset_axes(
         [1.055, heatmap_bottom, 0.024, heatmap_top - heatmap_bottom]
     )
-    gradient = np.linspace(-5.0, 5.0, 256).reshape(-1, 1)
+    gradient = np.linspace(-8.0, 8.0, 256).reshape(-1, 1)
     cax.imshow(
         gradient,
         cmap=HEATMAP_CMAP,
         norm=HEATMAP_NORM,
         aspect="auto",
-        extent=[0, 1, -5, 5],
+        extent=[0, 1, -8, 8],
         origin="lower",
         interpolation="bilinear",
     )
     cax.set_xlim(0, 1)
-    cax.set_ylim(-5, 5)
+    cax.set_ylim(-8, 8)
     cax.set_xticks([])
-    cax.set_yticks([-5, -2.5, 0, 2.5, 5])
-    cax.set_yticklabels(["−5", "−2.5", "0", "+2.5", "+5"], fontsize=FS_TICK)
+    cax.set_yticks([-8, -4, 0, 4, 8])
+    cax.set_yticklabels(["−8", "−4", "0", "+4", "+8"], fontsize=FS_TICK)
     cax.yaxis.tick_left()
     cax.yaxis.set_label_position("right")
     cax.tick_params(axis="y", length=1.5, width=0.4, color=MUTED, pad=1.8)
@@ -399,7 +400,7 @@ def draw_driver_decomposition(ax: mpl.axes.Axes, profit_df: pd.DataFrame) -> Non
     ax.set_xticks(x_city)
     ax.set_xticklabels([f"{city}\n({KOPPEN[city]})" for city in CITIES])
     ax.set_xlim(-0.52, len(CITIES) - 0.48)
-    ax.set_ylim(-6.2, 6.2)
+    ax.set_ylim(-7.2, 6.2)
     ax.set_yticks(np.arange(-6, 7, 2))
     ax.set_ylabel("Contribution to NPV change (%)", labelpad=2)
     ax.grid(axis="y", color=GRID, lw=0.4, zorder=0)
@@ -502,6 +503,8 @@ def draw_fleet_bars(
     small: bool = False,
 ) -> None:
     x = np.arange(len(city_list))
+    sd_col = f"Cum_{year}_sd_M"
+    has_sd = sd_col in fleet_df.columns
     for scenario_idx, scenario in enumerate(FLEET_SCENARIOS):
         median, lower_error, upper_error = fleet_arrays(
             fleet_df, year, city_list, scenario
@@ -515,17 +518,44 @@ def draw_fleet_bars(
             edgecolor="none",
             zorder=3,
         )
-        ax.errorbar(
-            positions,
-            median,
-            yerr=[lower_error, upper_error],
-            fmt="none",
-            ecolor=FLEET_ERROR_COLORS[scenario],
-            capsize=1.6 if not small else 1.2,
-            capthick=0.45,
-            lw=0.45,
-            zorder=5,
-        )
+        if has_sd and not small:
+            sd_vals = np.asarray([
+                float(fleet_df.loc[(fleet_df["City"] == c) & (fleet_df["Scenario"] == scenario), sd_col].iloc[0])
+                for c in city_list
+            ])
+            ax.errorbar(
+                positions,
+                median,
+                yerr=[lower_error, upper_error],
+                fmt="none",
+                ecolor="#9A9A9A",
+                capsize=1.3,
+                capthick=0.45,
+                lw=0.55,
+                zorder=4,
+            )
+            ax.errorbar(
+                positions,
+                median,
+                yerr=sd_vals,
+                fmt="none",
+                ecolor=FLEET_ERROR_COLORS[scenario],
+                capsize=0,
+                lw=1.15,
+                zorder=5,
+            )
+        else:
+            ax.errorbar(
+                positions,
+                median,
+                yerr=[lower_error, upper_error],
+                fmt="none",
+                ecolor=FLEET_ERROR_COLORS[scenario],
+                capsize=1.6 if not small else 1.2,
+                capthick=0.45,
+                lw=0.45,
+                zorder=5,
+            )
 
     ax.axhline(0, color="#272727", linewidth=0.45, zorder=2)
     ax.set_xlim(-0.52, len(city_list) - 0.48)
@@ -670,23 +700,25 @@ def build_figure(
     ax_c.set_ylabel("Cumulative NPV change (million US$)", labelpad=2)
 
     fleet_legend = [
-        Patch(facecolor=FLEET_COLORS[scenario], edgecolor="none")
+        Patch(facecolor=FLEET_COLORS[scenario], edgecolor="none", label=FLEET_LABELS[scenario])
         for scenario in FLEET_SCENARIOS
     ]
+    if "Cum_2100_sd_M" in fleet_df.columns:
+        fleet_legend.extend([
+            Line2D([0], [0], color="#333333", lw=1.4, label="±1 SD (inner)"),
+            Line2D([0], [0], color="#9A9A9A", lw=0.7, marker="|", ms=5, label="Fleet & deployment envelope (outer)"),
+        ])
     fig.legend(
-        fleet_legend,
-        [FLEET_LABELS[scenario] for scenario in FLEET_SCENARIOS],
-        title="Climate scenario",
-        title_fontsize=FS_TITLE,
+        handles=fleet_legend,
         loc="lower center",
         bbox_to_anchor=(0.52, 0.018),
-        ncol=3,
+        ncol=len(fleet_legend),
         frameon=False,
-        fontsize=FS_TICK,
-        handlelength=1.15,
+        fontsize=FS_FOOT,
+        handlelength=1.25,
         handleheight=0.9,
-        handletextpad=0.40,
-        columnspacing=1.6,
+        handletextpad=0.35,
+        columnspacing=1.1,
     )
     return fig
 

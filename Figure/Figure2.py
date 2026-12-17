@@ -67,7 +67,9 @@ hist_sl['pv_kwh_per_spot'] = hist_sl['avg_pv_gen_kwh'] / hist_sl['charger_num']
 hist_dpb = sl_pb1[(sl_pb1['ssp'] == 'ERA5') & (sl_pb1['period'] == '1986-2000')].copy()
 hist_dpb = hist_dpb[~hist_dpb.apply(
     lambda r: (r['city'], int(r['site_id'])) in outlier_keys, axis=1)].copy()
-hist_dpb['npv_per_spot'] = hist_dpb['npv_usd'] / hist_dpb['charger_num']
+npv_col = 'incremental_npv_usd' if 'incremental_npv_usd' in hist_dpb.columns else 'npv_usd'
+pay_col = 'incremental_payback_years' if 'incremental_payback_years' in hist_dpb.columns else 'payback_years'
+hist_dpb['npv_per_spot'] = hist_dpb[npv_col] / hist_dpb['charger_num']
 
 cf_mean = cf_df[cf_df['Year'].between(1986, 2000)][CITIES].mean()
 
@@ -77,7 +79,7 @@ def life_co2(city, years=15):
 
 
 npv_city = {c: hist_dpb[hist_dpb['city'] == c]['npv_per_spot'].values for c in CITIES}
-pay_city = {c: hist_dpb[hist_dpb['city'] == c]['payback_years'].values for c in CITIES}
+pay_city = {c: hist_dpb[hist_dpb['city'] == c][pay_col].values for c in CITIES}
 
 fig = plt.figure(figsize=(fs.FIG_W, fs.FIG_H), dpi=fs.DPI, facecolor='white')
 
@@ -244,28 +246,23 @@ ax_co2.tick_params(direction='in')
 ax_co2.set_ylim(0, max(co2_vals) * 1.22)
 
 npv_meds = np.array([np.median(npv_city[c]) for c in CITIES]) / 1000
-npv_lo   = np.array([np.median(npv_city[c]) - np.percentile(npv_city[c], 25)
-                     for c in CITIES]) / 1000
-npv_hi   = np.array([np.percentile(npv_city[c], 75) - np.median(npv_city[c])
-                     for c in CITIES]) / 1000
 
-ax_npv.bar(x, npv_meds, yerr=[npv_lo, npv_hi], capsize=1.8,
+ax_npv.bar(x, npv_meds,
            color=[CITY_COL[c] for c in CITIES],
-           edgecolor='white', linewidth=0.4, width=0.58, zorder=3, alpha=0.72,
-           error_kw=dict(lw=0.7, ecolor='#555555', capthick=0.7))
+           edgecolor='white', linewidth=0.4, width=0.58, zorder=3, alpha=0.78)
 for xi, val in enumerate(npv_meds):
-    ax_npv.text(xi, val + npv_hi[xi] + max(npv_meds) * 0.05, f'${val:.0f}k',
+    ax_npv.text(xi, val + max(npv_meds) * 0.04, f'${val:.1f}k',
                 ha='center', va='bottom', fontsize=fs.FS_ANNOT,
                 fontweight='bold', color=fs.COL_TEXT)
 
 ax_npv.set_xticks(x)
 ax_npv.set_xticklabels([f'{c}\n({KOP[c]})' for c in CITIES], fontsize=fs.FS_TICK)
-ax_npv.set_ylabel('NPV per pile (k US$)', fontsize=fs.FS_LABEL, labelpad=2)
+ax_npv.set_ylabel('Incremental NPV per pile\n(k US$, S\u2212G)', fontsize=fs.FS_LABEL, labelpad=2)
 ax_npv.yaxis.grid(True, color='#EEEEEE', lw=0.3, zorder=0)
 fs.clean_ax(ax_npv)
 ax_npv.set_axisbelow(True)
 ax_npv.tick_params(direction='in')
-ax_npv.set_ylim(0, (max(npv_meds) + max(npv_hi)) * 2.0)
+ax_npv.set_ylim(0, max(npv_meds) * 2.35)
 
 ax_pay = ax_npv.twinx()
 ax_pay.spines['top'].set_visible(False)
@@ -274,29 +271,33 @@ ax_pay.spines['right'].set_linewidth(fs.LW_AXIS)
 ax_pay.spines['right'].set_color('#888888')
 
 pay_meds = np.array([np.median(pay_city[c]) for c in CITIES])
-ax_pay.plot(x, pay_meds, color='#444444', lw=0.8, ls='--',
-            marker='D', ms=3.6, markerfacecolor='white',
+ax_pay.plot(x, pay_meds, color='#444444', lw=0.9, ls='--',
+            marker='D', ms=3.8, markerfacecolor='white',
             markeredgecolor='#444444', markeredgewidth=0.9, zorder=6)
 
-pay_off = (max(pay_meds) - min(pay_meds)) * 0.20 + 0.10
 for xi, val in enumerate(pay_meds):
-    ax_pay.text(xi, val + pay_off, f'{val:.1f} yr', ha='center', va='bottom',
-                fontsize=fs.FS_ANNOT, color='#444444', fontweight='bold')
+    if CITIES[xi] in ('JHB', 'MEL', 'SZH'):
+        ax_pay.text(xi, val - 0.40, f'{val:.1f} yr', ha='center', va='top',
+                    fontsize=fs.FS_ANNOT, color='#444444', fontweight='bold')
+    else:
+        ax_pay.text(xi, val + 0.35, f'{val:.1f} yr', ha='center', va='bottom',
+                    fontsize=fs.FS_ANNOT, color='#444444', fontweight='bold')
 
-ax_pay.set_ylabel('Payback period (yr)', fontsize=fs.FS_LABEL,
+ax_pay.set_ylabel('Incremental payback (yr)', fontsize=fs.FS_LABEL,
                   color='#444444', labelpad=2)
 ax_pay.tick_params(axis='y', colors='#444444', direction='in',
                    length=fs.TICK_LEN, labelsize=fs.FS_TICK)
-ax_pay.set_ylim(0, max(pay_meds) * 1.30)
+ax_pay.set_ylim(-max(pay_meds) * 1.15, max(pay_meds) * 1.25)
+ax_pay.set_yticks([0, 2, 4, 6])
 
 leg_d = [
-    mpatches.Patch(facecolor='#555555', alpha=0.80, label='Median NPV'),
+    mpatches.Patch(facecolor='#555555', alpha=0.80, label='Incremental NPV (S\u2212G)'),
     Line2D([0], [0], marker='D', color='#444444', ms=3.6, ls='--',
-           mfc='white', mew=0.9, label='Payback period'),
+           mfc='white', mew=0.9, label='Incremental payback'),
 ]
-ax_npv.legend(handles=leg_d, loc='upper center', bbox_to_anchor=(0.5, 1.02),
+ax_npv.legend(handles=leg_d, loc='upper center', bbox_to_anchor=(0.5, 1.12),
               ncol=2, fontsize=fs.FS_LEGEND, frameon=False,
-              handlelength=1.8, columnspacing=1.4)
+              handlelength=1.6, columnspacing=1.0)
 
 fs.PNG_DPI = 300
 fs.save_figure(fig, OUT_BASE)
