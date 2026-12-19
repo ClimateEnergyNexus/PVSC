@@ -86,10 +86,19 @@ per_charger_cost = _build_charger_cost_func()
 
 @dataclass
 class EconomicConfig:
-    discount_rate: float = 0.05
+    # R1 private after-tax commercial parameters (Option C-1)
+    discount_rate: float = 0.07                 # 7% real after-tax WACC
     project_lifetime: int = 15
-    charge_service_price: float = 0.04
+    depreciation_years: int = 15                # 15-year straight-line tax depreciation
+    charge_multiplier: float = 1.0              # 1.0x TOU electricity price on charging revenue
+    charge_service_price: float = 0.04          # US$/kWh service fee
+    carbon_credit_per_kwh_pv: float = 0.007     # US$/kWh PV carbon credit (taxable revenue)
+    host_fee_rate: float = 0.25                 # 25% host/platform share of charging gross margin
+    corporate_tax_rate: float = 0.25            # 25% corporate income tax on positive taxable income
     salvage_rate: float = 0.10
+    pv_degradation_per_year: float = 0.005      # 0.5%/yr PV degradation
+    charger_om_fraction: float = 0.02           # 2%/yr charger O&M on installed charger CAPEX
+    charger_capex_multiplier: float = 1.0       # 1.0x charger hardware cost (confirmed for R1)
 
     pv_cost_per_kw: float = 550
     ess_cost_per_kwh: float = 73
@@ -202,10 +211,23 @@ class StationPVESSOptimizer:
             "pv_gen_kwh": 0.0,
             "battery_throughput_kwh": 0.0,
             "revenue_charge_usd": 0.0,
+            "charging_margin_usd": 0.0,
+            "carbon_credit_usd": 0.0,
+            "host_fee_usd": 0.0,
+            "charger_om_cost_usd": 0.0,
             "year_revenue": 0.0,
             "pv_value_usd": 0.0,
             "ess_degradation_cost_usd": 0.0,
         } for y in years}
+
+        charger_num = int(self.site_info.get("charger_num", 0))
+        avg_power = float(self.site_info.get("avg_power", 0))
+        charger_capex = (
+            charger_num
+            * per_charger_cost(avg_power)
+            * cfg.charger_capex_multiplier
+        )
+        charger_om = charger_capex * cfg.charger_om_fraction
 
         if ess_capacity_kwh > 0:
             degradation_cost_per_kwh = (
@@ -228,7 +250,7 @@ class StationPVESSOptimizer:
         eta_c = cfg.ess_charge_eff
         eta_d = cfg.ess_discharge_eff
 
-        for year in years:
+        for year_index, year in enumerate(years):
             if ess_capacity_kwh <= 0:
                 effective_ess_kwh = 0.0
                 soc_min = 0.0
@@ -250,6 +272,7 @@ class StationPVESSOptimizer:
             y_tou_periods = tou_periods_all[mask]
 
             yr = year_results[year]
+            pv_eff = max(0.0, 1.0 - cfg.pv_degradation_per_year * year_index)
             for pv_unit, load, price_buy, price_sell, tou_period in zip(
                 y_pv_unit,
                 y_charge,
@@ -259,7 +282,7 @@ class StationPVESSOptimizer:
             ):
                 pv_unit = float(pv_unit)
                 load = float(load)
-                pv_power = pv_capacity_kw * pv_unit
+                pv_power = pv_capacity_kw * pv_unit * pv_eff
 
                 pv_to_load = min(pv_power, load)
                 residual_load = load - pv_to_load
@@ -324,12 +347,17 @@ class StationPVESSOptimizer:
                 yr["battery_throughput_kwh"] += batt_through * dt
 
                 revenue_charge = load * dt * (
-                    price_buy + cfg.charge_service_price
+                    cfg.charge_multiplier * price_buy + cfg.charge_service_price
+                )
+                charging_margin = load * dt * (
+                    (cfg.charge_multiplier - 1.0) * price_buy
+                    + cfg.charge_service_price
                 )
                 cost_grid_buy = (grid_to_load + grid_to_batt) * dt * price_buy
                 revenue_grid_sell = (pv_to_grid + batt_to_grid) * dt * price_sell
 
                 yr["revenue_charge_usd"] += revenue_charge
+                yr["charging_margin_usd"] += charging_margin
                 yr["year_revenue"] += revenue_charge + revenue_grid_sell - cost_grid_buy
                 yr["pv_value_usd"] += (pv_to_load * price_buy + pv_to_grid * price_sell) * dt
 
@@ -338,7 +366,19 @@ class StationPVESSOptimizer:
 
             om_cost = (pv_capacity_kw * cfg.om_cost_pv_per_kw_year +
                        ess_capacity_kwh * cfg.om_cost_ess_per_kwh_year)
-            yr["year_revenue"] = yr["year_revenue"] - om_cost - degradation_cost
+            carbon_credit = yr["pv_gen_kwh"] * cfg.carbon_credit_per_kwh_pv
+            host_fee = yr["charging_margin_usd"] * cfg.host_fee_rate
+            yr["carbon_credit_usd"] = carbon_credit
+            yr["host_fee_usd"] = host_fee
+            yr["charger_om_cost_usd"] = charger_om
+            yr["year_revenue"] = (
+                yr["year_revenue"]
+                + carbon_credit
+                - host_fee
+                - om_cost
+                - charger_om
+                - degradation_cost
+            )
 
         return year_results
 
@@ -359,17 +399,26 @@ class StationPVESSOptimizer:
         capex_ess = ess_capacity_kwh * cfg.ess_cost_per_kwh
         charger_num = int(self.site_info.get("charger_num", 0))
         avg_power = float(self.site_info.get("avg_power", 0))
-        capex_charger = charger_num * per_charger_cost(avg_power)
+        capex_charger = (
+            charger_num
+            * per_charger_cost(avg_power)
+            * cfg.charger_capex_multiplier
+        )
         capex_total = capex_pv + capex_ess + capex_charger
 
         npv = -capex_total
+        depreciation_annual = capex_total / cfg.depreciation_years
 
         for i, y in enumerate(years_sorted, start=1):
             if i > lifetime:
                 break
-            cf = year_results[y]["year_revenue"]
-            npv += cf / ((1 + cfg.discount_rate) ** i)
+            ebitda = year_results[y]["year_revenue"]
+            taxable = ebitda - depreciation_annual
+            tax = cfg.corporate_tax_rate * taxable if taxable > 0.0 else 0.0
+            net_cf = ebitda - tax
+            npv += net_cf / ((1 + cfg.discount_rate) ** i)
 
+        # Salvage is added after tax (the simplified R1 tax model does not tax it).
         salvage = capex_total * cfg.salvage_rate
         npv += salvage / ((1 + cfg.discount_rate) ** lifetime)
 
@@ -400,24 +449,44 @@ class StationPVESSOptimizer:
         year_results = self.simulate_with_capacities(pv_kw, ess_kwh)
         years = sorted(year_results.keys())
 
-        avg_cf = np.mean([year_results[y]["year_revenue"] for y in years])
         avg_charge_rev = np.mean([year_results[y]["revenue_charge_usd"] for y in years])
         avg_pv_gen = np.mean([year_results[y]["pv_gen_kwh"] for y in years])
         avg_pv_val = np.mean([year_results[y]["pv_value_usd"] for y in years])
         avg_ess_degr = np.mean([year_results[y]["ess_degradation_cost_usd"] for y in years])
+        avg_host_fee = np.mean([year_results[y]["host_fee_usd"] for y in years])
+        avg_carbon_credit = np.mean([year_results[y]["carbon_credit_usd"] for y in years])
+        avg_charger_om = np.mean([year_results[y]["charger_om_cost_usd"] for y in years])
 
         charger_num = int(self.site_info.get("charger_num", 0))
         avg_power = float(self.site_info.get("avg_power", 0))
         capex_pv = pv_kw * cfg.pv_cost_per_kw
         capex_ess = ess_kwh * cfg.ess_cost_per_kwh
-        capex_charger = charger_num * per_charger_cost(avg_power)
+        capex_charger = (
+            charger_num
+            * per_charger_cost(avg_power)
+            * cfg.charger_capex_multiplier
+        )
         capex_total = capex_pv + capex_ess + capex_charger
 
         npv = self.compute_npv(pv_kw, ess_kwh, year_results)
 
         grid_results = self.simulate_with_capacities(0.0, 0.0)
-        grid_avg_cf = np.mean([grid_results[y]["year_revenue"] for y in years])
         grid_npv = self.compute_npv(0.0, 0.0, grid_results)
+
+        def _after_tax_cf(results: Dict[int, Dict], capex: float):
+            dep = capex / cfg.depreciation_years
+            cfs = []
+            taxes = []
+            for y in years:
+                ebitda = results[y]["year_revenue"]
+                taxable = ebitda - dep
+                tax = cfg.corporate_tax_rate * taxable if taxable > 0.0 else 0.0
+                taxes.append(tax)
+                cfs.append(ebitda - tax)
+            return float(np.mean(cfs)), float(np.mean(taxes))
+
+        avg_cf, avg_tax = _after_tax_cf(year_results, capex_total)
+        grid_avg_cf, _ = _after_tax_cf(grid_results, capex_charger)
         inc_npv = npv - grid_npv
         inc_capex = capex_pv + capex_ess
         inc_cf = avg_cf - grid_avg_cf
@@ -446,6 +515,10 @@ class StationPVESSOptimizer:
             "avg_pv_gen_kwh": avg_pv_gen,
             "avg_pv_value_usd": avg_pv_val,
             "avg_ess_degradation_cost_usd": avg_ess_degr,
+            "avg_host_fee_usd": avg_host_fee,
+            "avg_carbon_credit_usd": avg_carbon_credit,
+            "avg_charger_om_usd": avg_charger_om,
+            "avg_tax_usd": avg_tax,
             "npv_usd": npv,
             "payback_years": payback,
             "grid_only_npv_usd": grid_npv,
