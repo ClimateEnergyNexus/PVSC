@@ -88,13 +88,8 @@ per_charger_cost = _build_charger_cost_func()
 class EconomicConfig:
     discount_rate: float = 0.05
     project_lifetime: int = 15
-    charge_energy_multiplier: float = 1.2
     charge_service_price: float = 0.04
-    carbon_benefit: float = 0.007
     salvage_rate: float = 0.10
-    charger_om_rate: float = 0.02
-    host_fee_rate: float = 0.25
-    tax_rate: float = 0.25
 
     pv_cost_per_kw: float = 550
     ess_cost_per_kwh: float = 73
@@ -107,9 +102,7 @@ class EconomicConfig:
     ess_soc_max: float = 0.90
     ess_c_rate: float = 0.5
 
-    pv_degradation_rate_per_year: float = 0.005
     ess_cycle_life: int = 6000
-    ess_eol_capacity_frac: float = 0.80
     ess_avg_dod: float = 0.80
     max_storage_duration_h: float = 5.0
 
@@ -219,15 +212,9 @@ class StationPVESSOptimizer:
                 cfg.ess_cost_per_kwh
                 / (cfg.ess_cycle_life * cfg.ess_avg_dod)
             )
-            ess_degrad_per_kwh = (
-                (1 - cfg.ess_eol_capacity_frac)
-                / (cfg.ess_cycle_life * cfg.ess_avg_dod * ess_capacity_kwh)
-            )
         else:
             degradation_cost_per_kwh = 0.0
-            ess_degrad_per_kwh = 0.0
 
-        cumulative_ess_throughput = 0.0
         soc = 0.5 * ess_capacity_kwh
 
         pv_unit_arr = self.pv_data["pv_unit_power_kw"].values
@@ -238,27 +225,17 @@ class StationPVESSOptimizer:
         tou_sell_all = self._tou_sell_prices
         tou_periods_all = self._tou_periods_arr
 
-        charger_num = int(self.site_info.get("charger_num", 0))
-        avg_power = float(self.site_info.get("avg_power", 0))
-        capex_charger = charger_num * per_charger_cost(avg_power)
-        capex_total = pv_capacity_kw * cfg.pv_cost_per_kw + ess_capacity_kwh * cfg.ess_cost_per_kwh + capex_charger
-        dep_yr = capex_total / (cfg.project_lifetime or len(years))
-        om_charger = capex_charger * cfg.charger_om_rate
-
         eta_c = cfg.ess_charge_eff
         eta_d = cfg.ess_discharge_eff
 
-        for yi, year in enumerate(years):
-            pv_eff = 1.0 - cfg.pv_degradation_rate_per_year * yi
-
-            ess_soh = 1.0 - cumulative_ess_throughput * ess_degrad_per_kwh
-            if ess_soh <= 0 or ess_capacity_kwh <= 0:
+        for year in years:
+            if ess_capacity_kwh <= 0:
                 effective_ess_kwh = 0.0
                 soc_min = 0.0
                 soc_max = 0.0
                 p_max = 0.0
             else:
-                effective_ess_kwh = ess_capacity_kwh * ess_soh
+                effective_ess_kwh = ess_capacity_kwh
                 soc_min = cfg.ess_soc_min * effective_ess_kwh
                 soc_max = cfg.ess_soc_max * effective_ess_kwh
                 p_max = cfg.ess_c_rate * effective_ess_kwh
@@ -273,7 +250,6 @@ class StationPVESSOptimizer:
             y_tou_periods = tou_periods_all[mask]
 
             yr = year_results[year]
-            yr_charge_margin = 0.0
             for pv_unit, load, price_buy, price_sell, tou_period in zip(
                 y_pv_unit,
                 y_charge,
@@ -283,7 +259,7 @@ class StationPVESSOptimizer:
             ):
                 pv_unit = float(pv_unit)
                 load = float(load)
-                pv_power = pv_capacity_kw * pv_unit * pv_eff
+                pv_power = pv_capacity_kw * pv_unit
 
                 pv_to_load = min(pv_power, load)
                 residual_load = load - pv_to_load
@@ -348,33 +324,21 @@ class StationPVESSOptimizer:
                 yr["battery_throughput_kwh"] += batt_through * dt
 
                 revenue_charge = load * dt * (
-                    price_buy * cfg.charge_energy_multiplier
-                    + cfg.charge_service_price
-                )
-                yr_charge_margin += load * dt * (
-                    price_buy * (cfg.charge_energy_multiplier - 1.0)
-                    + cfg.charge_service_price
+                    price_buy + cfg.charge_service_price
                 )
                 cost_grid_buy = (grid_to_load + grid_to_batt) * dt * price_buy
                 revenue_grid_sell = (pv_to_grid + batt_to_grid) * dt * price_sell
-                carbon_rev = pv_power * dt * cfg.carbon_benefit
 
                 yr["revenue_charge_usd"] += revenue_charge
-                yr["year_revenue"] += revenue_charge + revenue_grid_sell + carbon_rev - cost_grid_buy
+                yr["year_revenue"] += revenue_charge + revenue_grid_sell - cost_grid_buy
                 yr["pv_value_usd"] += (pv_to_load * price_buy + pv_to_grid * price_sell) * dt
-
-            cumulative_ess_throughput += yr["battery_throughput_kwh"]
 
             degradation_cost = yr["battery_throughput_kwh"] * degradation_cost_per_kwh
             yr["ess_degradation_cost_usd"] = degradation_cost
 
             om_cost = (pv_capacity_kw * cfg.om_cost_pv_per_kw_year +
-                       ess_capacity_kwh * cfg.om_cost_ess_per_kwh_year +
-                       om_charger)
-            ebitda = yr["year_revenue"] - cfg.host_fee_rate * yr_charge_margin - om_cost - degradation_cost
-            taxable = ebitda - dep_yr
-            tax = cfg.tax_rate * taxable if taxable > 0.0 else 0.0
-            yr["year_revenue"] = ebitda - tax
+                       ess_capacity_kwh * cfg.om_cost_ess_per_kwh_year)
+            yr["year_revenue"] = yr["year_revenue"] - om_cost - degradation_cost
 
         return year_results
 
