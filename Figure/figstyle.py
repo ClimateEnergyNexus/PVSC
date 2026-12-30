@@ -1,21 +1,19 @@
 from pathlib import Path
-
 import matplotlib as mpl
-
 
 MM = 1.0 / 25.4
 FIG_W = 180.0 * MM
 FIG_H = 145.0 * MM
 DPI = 300
-PNG_DPI = 300
+PNG_DPI = 600
 
-FS_TITLE = 10.0
-FS_LABEL = 10.0
-FS_TICK = 8.5
-FS_LEGEND = 8.5
-FS_ANNOT = 8.5
-FS_FOOT = 8.0
-FS_PANEL = 12.0
+FS_TITLE = 9.5
+FS_LABEL = 9.5
+FS_TICK = 8.0
+FS_LEGEND = 8.0
+FS_ANNOT = 7.8
+FS_FOOT = 7.5
+FS_PANEL = 11.5
 
 LW_AXIS = 0.6
 LW_GRID = 0.4
@@ -25,8 +23,8 @@ TICK_LEN = 2.2
 COL_TEXT = "#2C2C2A"
 COL_AXIS = "#5F5E5A"
 COL_TICK = "#3A3A3A"
-COL_MUTED = "#888780"
-COL_GRID = "#CFCFCF"
+COL_MUTED = "#787770"
+COL_GRID = "#DCDCDC"
 
 CITIES = ["AMS", "JHB", "LOA", "MEL", "SPO", "SZH"]
 KOPPEN = {
@@ -37,7 +35,14 @@ KOPPEN = {
     "SPO": "Cwb",
     "SZH": "Cwa",
 }
-DELTA = "Δ"
+CITY_COL = {
+    "AMS": "#4472C4",
+    "JHB": "#C0393B",
+    "LOA": "#E8916A",
+    "MEL": "#5B9BD5",
+    "SPO": "#C55A2D",
+    "SZH": "#548235",
+}
 
 
 def apply_style():
@@ -78,27 +83,12 @@ def apply_style():
     )
 
 
-def panel_label(ax, letter, x=-0.12, y=1.06, **kwargs):
-    return ax.text(
-        x,
-        y,
-        letter,
-        transform=ax.transAxes,
-        fontsize=FS_PANEL,
-        fontweight="bold",
-        color=COL_TEXT,
-        ha="left",
-        va="baseline",
-        **kwargs,
-    )
-
-
 def clean_ax(ax, grid_axis=None):
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
-    for spine in ("left", "bottom"):
-        ax.spines[spine].set_linewidth(LW_AXIS)
-        ax.spines[spine].set_color(COL_AXIS)
+    for sp in ("left", "bottom"):
+        ax.spines[sp].set_linewidth(LW_AXIS)
+        ax.spines[sp].set_color(COL_AXIS)
     ax.tick_params(
         axis="both",
         which="major",
@@ -108,13 +98,7 @@ def clean_ax(ax, grid_axis=None):
         length=TICK_LEN,
     )
     if grid_axis:
-        ax.grid(
-            axis=grid_axis,
-            linewidth=LW_GRID,
-            alpha=0.35,
-            linestyle=":",
-            zorder=0,
-        )
+        ax.grid(axis=grid_axis, linewidth=LW_GRID, alpha=0.4, linestyle=":", zorder=0)
         ax.set_axisbelow(True)
     return ax
 
@@ -122,11 +106,10 @@ def clean_ax(ax, grid_axis=None):
 def save_figure(fig, output_base, formats=("pdf", "png", "svg")):
     output_base = Path(output_base)
     output_base.parent.mkdir(parents=True, exist_ok=True)
-    for extension in formats:
-        dpi = PNG_DPI if extension.lower() in {"png", "tif", "tiff"} else DPI
-        output_path = Path(f"{output_base}.{extension}")
+    for ext in formats:
+        dpi = PNG_DPI if ext.lower() in {"png", "tif", "tiff"} else DPI
         fig.savefig(
-            output_path,
+            Path(f"{output_base}.{ext}"),
             dpi=dpi,
             facecolor="white",
             bbox_inches=None,
